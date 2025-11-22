@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
+import "@openzeppelin/contracts/access/Ownable.sol";
+import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import "@openzeppelin/contracts/utils/Pausable.sol";
+
 library Create2 {
     /**
      * @dev Deploys a contract using CREATE2. Reverts on failure.
@@ -14,13 +18,6 @@ library Create2 {
         }
         require(addr != address(0), "Create2: failed deploy");
         return addr;
-    }
-
-    /**
-     * @dev Computes the address for a contract deployed using CREATE2 (with deployer = address(0)).
-     */
-    function computeAddress(bytes32 salt, bytes32 bytecodeHash) internal pure returns (address) {
-        return computeAddress(salt, bytecodeHash, address(0));
     }
 
     /**
@@ -41,48 +38,41 @@ interface IERC20 {
 interface IERC721 {
     function transferFrom(address from, address to, uint256 tokenId) external;
     function ownerOf(uint256 tokenId) external view returns (address);
-    // Note: ERC721 transferFrom does not return a boolean value
-}
-
-interface IEntryPoint {
-    struct UserOperation {
-        address sender;
-        uint256 nonce;
-        bytes initCode;
-        bytes callData;
-        uint256 callGasLimit;
-        uint256 verificationGasLimit;
-        uint256 preVerificationGas;
-        uint256 maxFeePerGas;
-        uint256 maxPriorityFeePerGas;
-        bytes paymasterAndData;
-        bytes signature;
-    }
+    function safeTransferFrom(address from, address to, uint256 tokenId) external;
 }
 
 /**
  * @title EmailWallet
  * @notice Smart contract wallet for email-based accounts with ERC-4337 support
  */
-contract EmailWallet {
+contract EmailWallet is ReentrancyGuard {
     address public owner;
     address public immutable FACTORY;
     
     event WalletInitialized(address indexed owner);
-    event OwnerChanged(address indexed newOwner);
+    event OwnerChanged(address indexed oldOwner, address indexed newOwner);
+    event Executed(address indexed dest, uint256 value, bytes func);
     
-    modifier onlyOwnerOrEntryPoint() {
-        require(msg.sender == owner || msg.sender == FACTORY, "Not authorized");
+    error Unauthorized();
+    error AlreadyInitialized();
+    error ExecutionFailed();
+    error ZeroAddress();
+    
+    modifier onlyOwnerOrFactory() {
+        if (msg.sender != owner && msg.sender != FACTORY) revert Unauthorized();
         _;
     }
     
     constructor(address _factory) {
+        if (_factory == address(0)) revert ZeroAddress();
         FACTORY = _factory;
     }
     
     function initialize(address _owner) external {
-        require(msg.sender == FACTORY, "Only factory");
-        require(owner == address(0), "Already initialized");
+        if (msg.sender != FACTORY) revert Unauthorized();
+        if (owner != address(0)) revert AlreadyInitialized();
+        if (_owner == address(0)) revert ZeroAddress();
+        
         owner = _owner;
         emit WalletInitialized(_owner);
     }
@@ -91,15 +81,22 @@ contract EmailWallet {
         address dest,
         uint256 value,
         bytes calldata func
-    ) external onlyOwnerOrEntryPoint {
+    ) external onlyOwnerOrFactory nonReentrant {
+        if (dest == address(0)) revert ZeroAddress();
+        
         (bool success, ) = dest.call{value: value}(func);
-        require(success, "Execution failed");
+        if (!success) revert ExecutionFailed();
+        
+        emit Executed(dest, value, func);
     }
     
     function changeOwner(address newOwner) external {
-        require(msg.sender == owner, "Only owner");
+        if (msg.sender != owner) revert Unauthorized();
+        if (newOwner == address(0)) revert ZeroAddress();
+        
+        address oldOwner = owner;
         owner = newOwner;
-        emit OwnerChanged(newOwner);
+        emit OwnerChanged(oldOwner, newOwner);
     }
     
     receive() external payable {}
@@ -109,7 +106,7 @@ contract EmailWallet {
  * @title BaseMailer
  * @notice Enhanced email-crypto system with Account Abstraction support
  */
-contract BaseMailer {
+contract BaseMailer is Ownable, Pausable, ReentrancyGuard {
     struct Mail {
         bytes32 cid;
         address sender;
@@ -129,6 +126,10 @@ contract BaseMailer {
         bool claimed;
     }
     
+    // Constants
+    uint256 public constant MAX_EMAIL_LENGTH = 320; // RFC 5321 standard
+    uint256 public constant MIN_TRANSFER_AMOUNT = 1;
+    
     // Email registration
     mapping(string => address) public emailOwner;
     mapping(address => string) public addressToEmail;
@@ -147,36 +148,65 @@ contract BaseMailer {
     
     // Gas sponsorship
     mapping(address => bool) public authorizedRelayers;
-    address public owner;
     
-    event EmailRegistered(string email, address owner);
-    event MailSent(uint256 mailId, address sender, string recipient, bytes32 cid);
-    event CryptoSent(bytes32 indexed emailHash, address token, uint256 amount, address sender);
+    // Security: Rate limiting
+    mapping(address => uint256) public lastTransferTime;
+    uint256 public transferCooldown = 1 seconds;
+    
+    // Security: Maximum transfers per email
+    mapping(bytes32 => uint256) public transferCount;
+    uint256 public maxTransfersPerEmail = 1000;
+    
+    event EmailRegistered(string email, address indexed owner);
+    event MailSent(uint256 indexed mailId, address indexed sender, string recipient, bytes32 cid);
+    event CryptoSent(bytes32 indexed emailHash, address indexed token, uint256 amount, address indexed sender);
     event WalletCreated(bytes32 indexed emailHash, address walletAddress);
-    event WalletClaimed(bytes32 indexed emailHash, address walletAddress, address claimant);
-    event RelayerAuthorized(address relayer, bool authorized);
+    event WalletClaimed(bytes32 indexed emailHash, address walletAddress, address indexed claimant);
+    event RelayerAuthorized(address indexed relayer, bool authorized);
+    event TrustedRelayerUpdated(address indexed oldRelayer, address indexed newRelayer);
+    event TransferCooldownUpdated(uint256 newCooldown);
     
-    modifier onlyOwner() {
-        require(msg.sender == owner, "Not owner");
-        _;
-    }
+    error EmailTaken();
+    error EmailTooLong();
+    error Unauthorized();
+    error InvalidAmount();
+    error InvalidAddress();
+    error InvalidEmailHash();
+    error TransferFailed();
+    error WalletAlreadyClaimed();
+    error InvalidVerification();
+    error TransferLimitExceeded();
+    error RateLimitExceeded();
+    error InvalidMailId();
+    error NFTTransferFailed();
+    error NotNFTOwner();
     
     modifier onlyRelayer() {
-        require(authorizedRelayers[msg.sender], "Not authorized relayer");
+        if (!authorizedRelayers[msg.sender]) revert Unauthorized();
         _;
     }
     
-    constructor(address _trustedRelayer) {
-        owner = msg.sender;
+    modifier rateLimited() {
+        if (block.timestamp < lastTransferTime[msg.sender] + transferCooldown) {
+            revert RateLimitExceeded();
+        }
+        lastTransferTime[msg.sender] = block.timestamp;
+        _;
+    }
+    
+    constructor(address _trustedRelayer, address _initialOwner) Ownable(_initialOwner) {
+        if (_trustedRelayer == address(0)) revert InvalidAddress();
         trustedRelayer = _trustedRelayer;
-        authorizedRelayers[msg.sender] = true;
+        authorizedRelayers[_initialOwner] = true;
         authorizedRelayers[_trustedRelayer] = true;
     }
     
     // ============ EMAIL REGISTRATION ============
     
-    function registerEmail(string calldata email) external {
-        require(emailOwner[email] == address(0), "Email taken");
+    function registerEmail(string calldata email) external whenNotPaused {
+        if (bytes(email).length > MAX_EMAIL_LENGTH) revert EmailTooLong();
+        if (emailOwner[email] != address(0)) revert EmailTaken();
+        
         emailOwner[email] = msg.sender;
         addressToEmail[msg.sender] = email;
         emit EmailRegistered(email, msg.sender);
@@ -185,8 +215,11 @@ contract BaseMailer {
     function registerEmailWithPassword(
         string calldata email,
         address userAddress
-    ) external onlyRelayer {
-        require(emailOwner[email] == address(0), "Email taken");
+    ) external onlyRelayer whenNotPaused {
+        if (bytes(email).length > MAX_EMAIL_LENGTH) revert EmailTooLong();
+        if (emailOwner[email] != address(0)) revert EmailTaken();
+        if (userAddress == address(0)) revert InvalidAddress();
+        
         emailOwner[email] = userAddress;
         addressToEmail[userAddress] = email;
         emit EmailRegistered(email, userAddress);
@@ -199,7 +232,9 @@ contract BaseMailer {
         string calldata recipientEmail,
         bool isExternal,
         bool hasCrypto
-    ) external {
+    ) external whenNotPaused {
+        if (bytes(recipientEmail).length > MAX_EMAIL_LENGTH) revert EmailTooLong();
+        
         uint256 mailId = mails.length;
         
         mails.push(Mail({
@@ -221,31 +256,17 @@ contract BaseMailer {
     }
     
     function getMail(uint256 mailId) external view returns (Mail memory) {
-        require(mailId < mails.length, "Invalid mail ID");
+        if (mailId >= mails.length) revert InvalidMailId();
         return mails[mailId];
     }
     
     // ============ SMART WALLET FACTORY ============
     
-    /**
-     * @notice Compute deterministic wallet address for email
-     * @param email Email address
-     */
     function computeWalletAddress(string calldata email) public view returns (address) {
         bytes32 emailHash = keccak256(abi.encodePacked(email));
-        bytes32 salt = emailHash;
-        
-        bytes memory bytecode = abi.encodePacked(
-            type(EmailWallet).creationCode,
-            abi.encode(address(this))
-        );
-        
-        return Create2.computeAddress(salt, keccak256(bytecode), address(this));
+        return getWalletAddress(emailHash);
     }
     
-    /**
-     * @notice Get deterministic wallet address using email hash
-     */
     function getWalletAddress(bytes32 emailHash) public view returns (address) {
         bytes32 salt = emailHash;
         bytes memory bytecode = abi.encodePacked(
@@ -256,36 +277,33 @@ contract BaseMailer {
         return Create2.computeAddress(salt, keccak256(bytecode), address(this));
     }
     
-    // ============ CRYPTO TRANSFERS ============
-    
     function computeWalletHash(string calldata email) public pure returns (bytes32) {
         return keccak256(abi.encodePacked(email));
     }
     
-    /**
-     * @notice Send crypto to an email address
-     * @param emailHash Keccak256 hash of recipient email
-     * @param token ERC20 token address (address(0) for ETH)
-     * @param amount Amount to send
-     */
+    // ============ CRYPTO TRANSFERS ============
+    
     function sendToEmail(
         bytes32 emailHash,
         address token,
         uint256 amount
-    ) external payable {
-        require(amount > 0, "Amount must be > 0");
+    ) external payable nonReentrant whenNotPaused rateLimited {
+        if (amount < MIN_TRANSFER_AMOUNT) revert InvalidAmount();
+        if (emailHash == bytes32(0)) revert InvalidEmailHash();
+        if (transferCount[emailHash] >= maxTransfersPerEmail) revert TransferLimitExceeded();
         
         address walletAddress = getWalletAddress(emailHash);
         
         // Transfer funds directly to deterministic wallet address
         if (token == address(0)) {
-            // ETH transfer
-            require(msg.value == amount, "Incorrect ETH amount");
+            if (msg.value != amount) revert InvalidAmount();
             (bool success, ) = walletAddress.call{value: amount}("");
-            require(success, "ETH transfer failed");
+            if (!success) revert TransferFailed();
         } else {
-            // ERC20 transfer
-            require(IERC20(token).transferFrom(msg.sender, walletAddress, amount), "ERC20 transfer failed");
+            if (msg.value != 0) revert InvalidAmount();
+            if (!IERC20(token).transferFrom(msg.sender, walletAddress, amount)) {
+                revert TransferFailed();
+            }
         }
         
         // Record pending claim
@@ -299,28 +317,33 @@ contract BaseMailer {
             claimed: false
         }));
         
+        transferCount[emailHash]++;
+        
         emit CryptoSent(emailHash, token, amount, msg.sender);
     }
     
-    /**
-     * @notice Send NFT to email address
-     */
     function sendNftToEmail(
         bytes32 emailHash,
         address nftContract,
         uint256 tokenId
-    ) external {
+    ) external nonReentrant whenNotPaused rateLimited {
+        if (emailHash == bytes32(0)) revert InvalidEmailHash();
+        if (nftContract == address(0)) revert InvalidAddress();
+        if (transferCount[emailHash] >= maxTransfersPerEmail) revert TransferLimitExceeded();
+        
         address walletAddress = getWalletAddress(emailHash);
         
-        // Verify sender owns the NFT before transfer
-        require(IERC721(nftContract).ownerOf(tokenId) == msg.sender, "Not NFT owner");
+        // Verify sender owns the NFT
+        if (IERC721(nftContract).ownerOf(tokenId) != msg.sender) revert NotNFTOwner();
         
-        // Transfer NFT directly to deterministic wallet
-        try IERC721(nftContract).transferFrom(msg.sender, walletAddress, tokenId) {
+        // Use safeTransferFrom for better compatibility
+        try IERC721(nftContract).safeTransferFrom(msg.sender, walletAddress, tokenId) {
             // Verify transfer was successful
-            require(IERC721(nftContract).ownerOf(tokenId) == walletAddress, "NFT transfer failed");
+            if (IERC721(nftContract).ownerOf(tokenId) != walletAddress) {
+                revert NFTTransferFailed();
+            }
         } catch {
-            revert("NFT transfer failed");
+            revert NFTTransferFailed();
         }
         
         // Record pending claim
@@ -334,6 +357,8 @@ contract BaseMailer {
             claimed: false
         }));
         
+        transferCount[emailHash]++;
+        
         emit CryptoSent(emailHash, nftContract, tokenId, msg.sender);
     }
     
@@ -342,35 +367,36 @@ contract BaseMailer {
         address token,
         uint256 amount,
         bool isNft
-    ) external payable {
-        require(amount > 0, "Amount must be > 0");
+    ) external payable nonReentrant whenNotPaused rateLimited {
+        if (amount < MIN_TRANSFER_AMOUNT) revert InvalidAmount();
+        if (bytes(recipientEmail).length > MAX_EMAIL_LENGTH) revert EmailTooLong();
         
-        // compute keccak256 hash of the recipient email (bytes32)
         bytes32 emailHash = keccak256(abi.encodePacked(recipientEmail));
+        if (transferCount[emailHash] >= maxTransfersPerEmail) revert TransferLimitExceeded();
         
-        // Use deterministic wallet address from getWalletAddress
         address walletAddress = getWalletAddress(emailHash);
         
         // Transfer assets
         if (isNft) {
-            // Verify sender owns the NFT before transfer
-            require(IERC721(token).ownerOf(amount) == msg.sender, "Not NFT owner");
+            if (token == address(0)) revert InvalidAddress();
+            if (IERC721(token).ownerOf(amount) != msg.sender) revert NotNFTOwner();
             
-            // NFT transfer with try-catch
-            try IERC721(token).transferFrom(msg.sender, walletAddress, amount) {
-                // Verify transfer was successful
-                require(IERC721(token).ownerOf(amount) == walletAddress, "NFT transfer failed");
+            try IERC721(token).safeTransferFrom(msg.sender, walletAddress, amount) {
+                if (IERC721(token).ownerOf(amount) != walletAddress) {
+                    revert NFTTransferFailed();
+                }
             } catch {
-                revert("NFT transfer failed");
+                revert NFTTransferFailed();
             }
         } else if (token == address(0)) {
-            // ETH transfer
-            require(msg.value == amount, "Incorrect ETH amount");
+            if (msg.value != amount) revert InvalidAmount();
             (bool success, ) = walletAddress.call{value: amount}("");
-            require(success, "ETH transfer failed");
+            if (!success) revert TransferFailed();
         } else {
-            // ERC20 transfer
-            require(IERC20(token).transferFrom(msg.sender, walletAddress, amount), "ERC20 transfer failed");
+            if (msg.value != 0) revert InvalidAmount();
+            if (!IERC20(token).transferFrom(msg.sender, walletAddress, amount)) {
+                revert TransferFailed();
+            }
         }
         
         // Record transfer
@@ -384,9 +410,10 @@ contract BaseMailer {
             claimed: false
         }));
         
+        transferCount[emailHash]++;
+        
         emit CryptoSent(emailHash, token, amount, msg.sender);
     }
-    
     
     function getPendingTransfers(string calldata email) 
         external 
@@ -405,27 +432,25 @@ contract BaseMailer {
         return pendingTransfers[emailHash];
     }
     
-    /**
-     * @notice Deploy wallet and transfer ownership to claimant
-     * @param email Plaintext email (verified off-chain)
-     * @param claimantOwner Address that will control the wallet
-     * @param verificationProof Off-chain signature proving email ownership
-     */
+    // ============ WALLET CLAIMING ============
+    
     function claimWallet(
         string calldata email,
         address claimantOwner,
         bytes calldata verificationProof
-    ) external onlyRelayer {
+    ) external onlyRelayer nonReentrant whenNotPaused {
+        if (claimantOwner == address(0)) revert InvalidAddress();
+        if (bytes(email).length > MAX_EMAIL_LENGTH) revert EmailTooLong();
+        
         bytes32 emailHash = keccak256(abi.encodePacked(email));
         
-        require(
-            verifyEmailOwnership(email, claimantOwner, verificationProof),
-            "Invalid email verification"
-        );
+        if (!verifyEmailOwnership(email, claimantOwner, verificationProof)) {
+            revert InvalidVerification();
+        }
         
         // Check if wallet already deployed
         address walletAddress = getWalletAddress(emailHash);
-        require(!isWalletDeployed[walletAddress], "Wallet already claimed");
+        if (isWalletDeployed[walletAddress]) revert WalletAlreadyClaimed();
         
         // Deploy the wallet using CREATE2
         bytes memory bytecode = abi.encodePacked(
@@ -434,7 +459,7 @@ contract BaseMailer {
         );
         
         address deployedWallet = Create2.deploy(0, emailHash, bytecode);
-        require(deployedWallet == walletAddress, "Deployment address mismatch");
+        if (deployedWallet != walletAddress) revert TransferFailed();
         
         // Initialize the wallet
         EmailWallet(payable(deployedWallet)).initialize(claimantOwner);
@@ -448,28 +473,25 @@ contract BaseMailer {
             transfers[i].claimed = true;
         }
         
-        // Register email to address mapping
-        emailOwner[email] = claimantOwner;
-        addressToEmail[claimantOwner] = email;
+        // Register email to address mapping if not already registered
+        if (emailOwner[email] == address(0)) {
+            emailOwner[email] = claimantOwner;
+            addressToEmail[claimantOwner] = email;
+            emit EmailRegistered(email, claimantOwner);
+        }
         
         emit WalletCreated(emailHash, walletAddress);
         emit WalletClaimed(emailHash, walletAddress, claimantOwner);
-        emit EmailRegistered(email, claimantOwner);
     }
     
-    /**
-     * @notice Verify email ownership (called by relayer with off-chain proof)
-     */
     function verifyEmailOwnership(
         string calldata email,
         address claimant,
         bytes calldata proof
     ) internal view returns (bool) {
-        // Verify signature from trusted relayer that confirmed email ownership
         bytes32 messageHash = keccak256(abi.encodePacked(email, claimant));
         address signer = recoverSigner(messageHash, proof);
         
-        // Check if signer is authorized relayer
         return signer == trustedRelayer;
     }
     
@@ -500,21 +522,41 @@ contract BaseMailer {
         }
     }
     
-    
     // ============ ADMIN FUNCTIONS ============
     
     function authorizeRelayer(address relayer, bool authorized) external onlyOwner {
+        if (relayer == address(0)) revert InvalidAddress();
         authorizedRelayers[relayer] = authorized;
         emit RelayerAuthorized(relayer, authorized);
     }
     
     function setTrustedRelayer(address newRelayer) external onlyOwner {
+        if (newRelayer == address(0)) revert InvalidAddress();
+        address oldRelayer = trustedRelayer;
         trustedRelayer = newRelayer;
         authorizedRelayers[newRelayer] = true;
+        emit TrustedRelayerUpdated(oldRelayer, newRelayer);
+    }
+    
+    function setTransferCooldown(uint256 newCooldown) external onlyOwner {
+        transferCooldown = newCooldown;
+        emit TransferCooldownUpdated(newCooldown);
+    }
+    
+    function setMaxTransfersPerEmail(uint256 newMax) external onlyOwner {
+        maxTransfersPerEmail = newMax;
+    }
+    
+    function pause() external onlyOwner {
+        _pause();
+    }
+    
+    function unpause() external onlyOwner {
+        _unpause();
     }
     
     function withdrawFees() external onlyOwner {
-        payable(owner).transfer(address(this).balance);
+        payable(owner()).transfer(address(this).balance);
     }
     
     // ============ VIEW FUNCTIONS ============
@@ -529,5 +571,9 @@ contract BaseMailer {
     
     function getAddressEmail(address addr) external view returns (string memory) {
         return addressToEmail[addr];
+    }
+    
+    function getTransferCount(bytes32 emailHash) external view returns (uint256) {
+        return transferCount[emailHash];
     }
 }

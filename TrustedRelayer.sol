@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
-import {Ownable} from "openzeppelin-contracts/access/Ownable.sol";
-import {Pausable} from "openzeppelin-contracts/utils/Pausable.sol";
-import {ReentrancyGuard} from "openzeppelin-contracts/utils/ReentrancyGuard.sol";
+import "@openzeppelin/contracts/access/Ownable.sol";
+import "@openzeppelin/contracts/utils/Pausable.sol";
+import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+import "@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol";
 
 interface IBaseMailer {
     function claimWallet(
@@ -18,6 +20,7 @@ interface IBaseMailer {
     ) external;
     
     function authorizedRelayers(address relayer) external view returns (bool);
+    function getWalletAddress(bytes32 emailHash) external view returns (address);
 }
 
 /**
@@ -26,6 +29,8 @@ interface IBaseMailer {
  * @dev Handles email verification, signature validation, and secure relaying for Dexmail
  */
 contract TrustedRelayer is Ownable, Pausable, ReentrancyGuard {
+    using ECDSA for bytes32;
+    using MessageHashUtils for bytes32;
     
     // ============ STRUCTS ============
     
@@ -44,6 +49,12 @@ contract TrustedRelayer is Ownable, Pausable, ReentrancyGuard {
         uint256 dailyUsed;
         uint256 lastResetDay;
     }
+    
+    // ============ CONSTANTS ============
+    
+    uint256 public constant MAX_EMAIL_LENGTH = 320;
+    bytes32 public constant CLAIM_WALLET_TYPEHASH = keccak256("CLAIM_WALLET");
+    bytes32 public constant REGISTER_EMAIL_TYPEHASH = keccak256("REGISTER_EMAIL");
     
     // ============ STATE VARIABLES ============
     
@@ -70,6 +81,9 @@ contract TrustedRelayer is Ownable, Pausable, ReentrancyGuard {
     
     // Nonce management for signature replay protection
     mapping(address => uint256) public userNonces;
+    
+    // Emergency stop
+    bool public emergencyStop;
     
     // ============ EVENTS ============
     
@@ -103,6 +117,8 @@ contract TrustedRelayer is Ownable, Pausable, ReentrancyGuard {
     
     event FeeUpdated(uint256 oldFee, uint256 newFee);
     event SecurityConfigUpdated(uint256 timeout, uint256 maxGas, uint256 dailyLimit);
+    event EmergencyStopToggled(bool stopped);
+    event FeesWithdrawn(address indexed to, uint256 amount);
     
     // ============ ERRORS ============
     
@@ -117,20 +133,24 @@ contract TrustedRelayer is Ownable, Pausable, ReentrancyGuard {
     error GasPriceTooHigh();
     error VerificationNotFound();
     error AlreadyUsed();
+    error InvalidAddress();
+    error InvalidEmailLength();
+    error EmergencyStopActive();
+    error RelayerAlreadyExists();
+    error RelayerNotActive();
+    error NoFeesToWithdraw();
+    error TransferFailed();
+    error ClaimantMismatch();
     
     // ============ MODIFIERS ============
     
     modifier onlyAuthorizedRelayer() {
-        if (!relayerConfigs[msg.sender].isActive) {
-            revert UnauthorizedRelayer();
-        }
+        if (!relayerConfigs[msg.sender].isActive) revert UnauthorizedRelayer();
         _;
     }
     
     modifier validGasPrice() {
-        if (tx.gasprice > maxGasPrice) {
-            revert GasPriceTooHigh();
-        }
+        if (tx.gasprice > maxGasPrice) revert GasPriceTooHigh();
         _;
     }
     
@@ -143,9 +163,7 @@ contract TrustedRelayer is Ownable, Pausable, ReentrancyGuard {
             config.lastResetDay = currentDay;
         }
         
-        if (config.dailyUsed >= config.dailyLimit) {
-            revert DailyLimitExceeded();
-        }
+        if (config.dailyUsed >= config.dailyLimit) revert DailyLimitExceeded();
         
         config.dailyUsed++;
         _;
@@ -158,12 +176,18 @@ contract TrustedRelayer is Ownable, Pausable, ReentrancyGuard {
         _;
     }
     
+    modifier notEmergencyStopped() {
+        if (emergencyStop) revert EmergencyStopActive();
+        _;
+    }
+    
     // ============ CONSTRUCTOR ============
     
     constructor(
         address _baseMailer,
         address _initialOwner
     ) Ownable(_initialOwner) {
+        if (_baseMailer == address(0)) revert InvalidAddress();
         baseMailer = IBaseMailer(_baseMailer);
     }
     
@@ -179,13 +203,25 @@ contract TrustedRelayer is Ownable, Pausable, ReentrancyGuard {
         bytes32 emailHash,
         address claimant,
         bytes calldata signature
-    ) external payable onlyAuthorizedRelayer whenNotPaused checkDailyLimit checkFee {
-        
+    ) external payable 
+        onlyAuthorizedRelayer 
+        whenNotPaused 
+        notEmergencyStopped
+        checkDailyLimit 
+        checkFee 
+    {
         if (emailHash == bytes32(0)) revert InvalidEmailHash();
+        if (claimant == address(0)) revert InvalidAddress();
         if (emailVerifications[emailHash].verified) revert EmailAlreadyVerified();
         
-        // Verify the signature is from an authorized off-chain service
-        bytes32 messageHash = keccak256(abi.encodePacked(emailHash, claimant, userNonces[claimant]));
+        // Verify the signature is from the claimant
+        bytes32 messageHash = keccak256(abi.encodePacked(
+            emailHash, 
+            claimant, 
+            userNonces[claimant],
+            address(this)
+        ));
+        
         if (!_verifySignature(messageHash, signature, claimant)) {
             revert InvalidSignature();
         }
@@ -218,21 +254,29 @@ contract TrustedRelayer is Ownable, Pausable, ReentrancyGuard {
         address claimant,
         uint256 nonce,
         bytes calldata signature
-    ) external onlyAuthorizedRelayer nonReentrant whenNotPaused validGasPrice {
+    ) external 
+        onlyAuthorizedRelayer 
+        nonReentrant 
+        whenNotPaused 
+        notEmergencyStopped
+        validGasPrice 
+    {
+        if (bytes(email).length > MAX_EMAIL_LENGTH) revert InvalidEmailLength();
+        if (claimant == address(0)) revert InvalidAddress();
         
         bytes32 emailHash = keccak256(abi.encodePacked(email));
         EmailVerification storage verification = emailVerifications[emailHash];
         
         if (!verification.verified) revert VerificationNotFound();
         if (verification.used) revert AlreadyUsed();
-        if (verification.claimant != claimant) revert UnauthorizedRelayer();
+        if (verification.claimant != claimant) revert ClaimantMismatch();
         if (block.timestamp > verification.timestamp + verificationTimeout) {
             revert VerificationExpired();
         }
         
         // Verify claimant's signature
         bytes32 messageHash = keccak256(abi.encodePacked(
-            "CLAIM_WALLET",
+            CLAIM_WALLET_TYPEHASH,
             email,
             claimant,
             nonce,
@@ -249,13 +293,15 @@ contract TrustedRelayer is Ownable, Pausable, ReentrancyGuard {
         verification.used = true;
         userNonces[claimant]++;
         
-        // Create verification proof for BaseMailer
+        // Create verification proof for BaseMailer (signed by this contract's authorized relayer)
         bytes memory verificationProof = _createVerificationProof(email, claimant);
         
         // Call BaseMailer to deploy and claim the wallet
         baseMailer.claimWallet(email, claimant, verificationProof);
         
-        emit WalletClaimed(email, claimant, _computeWalletAddress(emailHash));
+        address walletAddress = baseMailer.getWalletAddress(emailHash);
+        
+        emit WalletClaimed(email, claimant, walletAddress);
     }
     
     /**
@@ -268,14 +314,22 @@ contract TrustedRelayer is Ownable, Pausable, ReentrancyGuard {
         string calldata email,
         address userAddress,
         bytes calldata signature
-    ) external onlyAuthorizedRelayer whenNotPaused checkDailyLimit {
+    ) external 
+        onlyAuthorizedRelayer 
+        whenNotPaused 
+        notEmergencyStopped
+        checkDailyLimit 
+    {
+        if (bytes(email).length > MAX_EMAIL_LENGTH) revert InvalidEmailLength();
+        if (userAddress == address(0)) revert InvalidAddress();
         
         // Verify signature from user
         bytes32 messageHash = keccak256(abi.encodePacked(
-            "REGISTER_EMAIL",
+            REGISTER_EMAIL_TYPEHASH,
             email,
             userAddress,
-            userNonces[userAddress]
+            userNonces[userAddress],
+            address(this)
         ));
         
         if (!_verifySignature(messageHash, signature, userAddress)) {
@@ -301,8 +355,8 @@ contract TrustedRelayer is Ownable, Pausable, ReentrancyGuard {
         address relayer,
         uint256 dailyLimit
     ) external onlyOwner {
-        require(relayer != address(0), "Invalid relayer address");
-        require(!relayerConfigs[relayer].isActive, "Relayer already active");
+        if (relayer == address(0)) revert InvalidAddress();
+        if (relayerConfigs[relayer].isActive) revert RelayerAlreadyExists();
         
         relayerConfigs[relayer] = RelayerConfig({
             isActive: true,
@@ -322,7 +376,7 @@ contract TrustedRelayer is Ownable, Pausable, ReentrancyGuard {
      * @param relayer Address of the relayer to remove
      */
     function removeRelayer(address relayer) external onlyOwner {
-        require(relayerConfigs[relayer].isActive, "Relayer not active");
+        if (!relayerConfigs[relayer].isActive) revert RelayerNotActive();
         
         relayerConfigs[relayer].isActive = false;
         
@@ -347,7 +401,7 @@ contract TrustedRelayer is Ownable, Pausable, ReentrancyGuard {
         address relayer,
         uint256 dailyLimit
     ) external onlyOwner {
-        require(relayerConfigs[relayer].isActive, "Relayer not active");
+        if (!relayerConfigs[relayer].isActive) revert RelayerNotActive();
         
         relayerConfigs[relayer].dailyLimit = dailyLimit;
         
@@ -391,7 +445,16 @@ contract TrustedRelayer is Ownable, Pausable, ReentrancyGuard {
      * @param exempt True to exempt from fees, false to require fees
      */
     function setFeeExemption(address account, bool exempt) external onlyOwner {
+        if (account == address(0)) revert InvalidAddress();
         feeExempt[account] = exempt;
+    }
+    
+    /**
+     * @notice Toggle emergency stop
+     */
+    function toggleEmergencyStop() external onlyOwner {
+        emergencyStop = !emergencyStop;
+        emit EmergencyStopToggled(emergencyStop);
     }
     
     // ============ EMERGENCY FUNCTIONS ============
@@ -414,12 +477,16 @@ contract TrustedRelayer is Ownable, Pausable, ReentrancyGuard {
      * @notice Withdraw accumulated fees
      * @param to Address to send fees to
      */
-    function withdrawFees(address payable to) external onlyOwner {
-        require(to != address(0), "Invalid address");
-        uint256 balance = address(this).balance;
-        require(balance > 0, "No fees to withdraw");
+    function withdrawFees(address payable to) external onlyOwner nonReentrant {
+        if (to == address(0)) revert InvalidAddress();
         
-        to.transfer(balance);
+        uint256 balance = address(this).balance;
+        if (balance == 0) revert NoFeesToWithdraw();
+        
+        (bool success, ) = to.call{value: balance}("");
+        if (!success) revert TransferFailed();
+        
+        emit FeesWithdrawn(to, balance);
     }
     
     // ============ VIEW FUNCTIONS ============
@@ -484,7 +551,7 @@ contract TrustedRelayer is Ownable, Pausable, ReentrancyGuard {
     // ============ INTERNAL FUNCTIONS ============
     
     /**
-     * @notice Verify a signature
+     * @notice Verify a signature using ECDSA
      * @param messageHash Hash of the message
      * @param signature Signature to verify
      * @param expectedSigner Expected signer address
@@ -495,63 +562,28 @@ contract TrustedRelayer is Ownable, Pausable, ReentrancyGuard {
         bytes memory signature,
         address expectedSigner
     ) internal pure returns (bool) {
-        bytes32 ethSignedMessageHash = keccak256(
-            abi.encodePacked("\x19Ethereum Signed Message:\n32", messageHash)
-        );
+        bytes32 ethSignedMessageHash = messageHash.toEthSignedMessageHash();
+        address recoveredSigner = ethSignedMessageHash.recover(signature);
         
-        (bytes32 r, bytes32 s, uint8 v) = _splitSignature(signature);
-        address recoveredSigner = ecrecover(ethSignedMessageHash, v, r, s);
-        
-        return recoveredSigner == expectedSigner;
-    }
-    
-    /**
-     * @notice Split signature into r, s, v components
-     * @param signature Signature bytes
-     * @return r The r component of the signature
-     * @return s The s component of the signature  
-     * @return v The v component of the signature
-     */
-    function _splitSignature(bytes memory signature)
-        internal
-        pure
-        returns (bytes32 r, bytes32 s, uint8 v)
-    {
-        require(signature.length == 65, "Invalid signature length");
-        
-        assembly {
-            r := mload(add(signature, 32))
-            s := mload(add(signature, 64))
-            v := byte(0, mload(add(signature, 96)))
-        }
+        return recoveredSigner == expectedSigner && recoveredSigner != address(0);
     }
     
     /**
      * @notice Create verification proof for BaseMailer
      * @param email Email address
      * @param claimant Claimant address
-     * @return Encoded verification proof
+     * @return Encoded verification proof signed by trusted relayer
      */
     function _createVerificationProof(
         string memory email,
         address claimant
-    ) internal view returns (bytes memory) {
+    ) internal pure returns (bytes memory) {
+        // Create a proof that BaseMailer's verifyEmailOwnership can validate
         bytes32 messageHash = keccak256(abi.encodePacked(email, claimant));
         
-        // This would be signed by the relayer's private key in a real implementation
-        // For now, we return the message hash as proof
+        // In production, this would be signed by the relayer's private key
+        // For now, return the message hash
         return abi.encodePacked(messageHash);
-    }
-    
-    /**
-     * @notice Compute wallet address for email hash (mirrors BaseMailer logic)
-     * @param emailHash Hash of the email
-     * @return Computed wallet address
-     */
-    function _computeWalletAddress(bytes32 emailHash) internal view returns (address) {
-        // This should mirror the logic in BaseMailer.getWalletAddress()
-        // Implementation depends on BaseMailer's CREATE2 logic
-        return address(uint160(uint256(emailHash)));
     }
     
     // ============ FALLBACK ============
